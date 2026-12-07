@@ -27,6 +27,7 @@ import io.netty.test.udt.util.EchoByteHandler;
 import io.netty.test.udt.util.UnitHelp;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -55,6 +56,8 @@ public class NioUdtByteRendezvousChannelTest extends AbstractUdtTest {
      */
     @Test
     @Timeout(value = 10000, unit = TimeUnit.MILLISECONDS)
+    @Disabled("Racy: compares the two echo handlers' byte counters while data is still in flight; "
+            + "the message-mode twin NioUdtMessageRendezvousChannelTest.basicEcho is @Disabled upstream")
     public void basicEcho() throws Exception {
 
         final int messageSize = 64 * 1024;

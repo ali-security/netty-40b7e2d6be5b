@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire test selector (space or comma separated); empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,15 +39,39 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 48
     strategy:
+      fail-fast: false
       matrix:
+        # The linux-x86_64-java11 leg runs docker-compose's `build` command (clean install of the whole
+        # reactor with tests, then the testsuite-shading failsafe run). On the fork a run is capped at
+        # 50 minutes, so the reactor is split into module shards: each shard installs its upstream
+        # modules with -DskipTests and then runs the same `clean install` (same flags) over its own
+        # modules with tests. Together the shards cover every module of the reactor.
         include:
-          - setup: linux-x86_64-java11
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+          - setup: linux-x86_64-java11-core
+            modules: "dev-tools,common,buffer,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,resolver,transport,transport-native-unix-common,transport-native-unix-common-tests,pkitesting,testsuite-common,jfr-stub,varhandle-stub"
+          - setup: linux-x86_64-java11-handler-codecs
+            modules: "handler,handler-proxy,handler-ssl-ocsp,codec-http,codec-socks,codec-mqtt,transport-sctp,codec-dns,codec-haproxy,codec-memcache,codec-redis,codec-smtp,codec-stomp,codec-xml,resolver-dns,transport-rxtx,transport-udt"
+            upload: true
+          - setup: linux-x86_64-java11-http2-quic
+            modules: "codec-http2,codec-classes-quic,codec-native-quic,codec-http3,testsuite-http2,testsuite-autobahn"
+          - setup: linux-x86_64-java11-native-transports
+            modules: "transport-classes-epoll,transport-native-epoll,transport-classes-io_uring,transport-native-io_uring,transport-classes-kqueue,transport-native-kqueue,resolver-dns-classes-macos,resolver-dns-native-macos,transport-blockhound-tests"
+          - setup: linux-x86_64-java11-testsuite
+            modules: "testsuite"
+          - setup: linux-x86_64-java11-integration
+            modules: "testsuite-jpms,testsuite-karaf,testsuite-osgi,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,example,microbench,all,bom,testsuite-shading"
+            shading: true
+
+    env:
+      COMPOSE_BUILD: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+      COMPOSE_RUN: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run -e CI=true build"
+      # Upstream's build flags with the statically linked BoringSSL tcnative (-Pboringssl, as in upstream's
+      # build-boringssl-static / build-pr boringssl legs): the CentOS 7 system OpenSSL 1.0.2 behind the
+      # linux-x86_64-fedora tcnative lacks TLSv1.3 and skips most OpenSSL engine tests in handler.
+      # Plus -Dduplicate-finder.skip (classpath lint gate); -Dxml.skip is upstream's own boringssl flag.
+      MVN_FLAGS: "-Pboringssl -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dduplicate-finder.skip=true"
 
     name: ${{ matrix.setup }}
     steps:
@@ -57,7 +80,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -66,10 +88,23 @@ jobs:
             cache-maven-
 
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        run: docker compose $COMPOSE_BUILD
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        shell: bash
+        run: |
+          TESTS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          SHADING=""
+          if [ "${{ matrix.shading }}" = "true" ]; then
+            SHADING="&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true"
+          fi
+          docker compose $COMPOSE_RUN /bin/bash -cl "
+            ./mvnw -B -ntp clean install -pl ${{ matrix.modules }} -am -DskipTests=true $MVN_FLAGS &&
+            ./mvnw -B -ntp install -pl ${{ matrix.modules }} $MVN_FLAGS $TESTS $SHADING
+          " | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
@@ -78,10 +113,25 @@ jobs:
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
+      - name: Surefire test summary and skipped tests
+        if: ${{ always() }}
+        shell: bash
+        run: python3 .github/scripts/surefire_summary.py
+
+      - name: Upload netty-handler jars
+        if: ${{ matrix.upload }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          if-no-files-found: error
+          path: |
+            handler/target/netty-handler-*.Final.jar
+            handler/target/netty-handler-*.Final-tests.jar
+
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
